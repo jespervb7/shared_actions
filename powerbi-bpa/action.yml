@@ -1,0 +1,63 @@
+name: Power BI Best Practice Analyzer
+description: >-
+  Runs Tabular Editor 2's Best Practice Analyzer on every Power BI
+  semantic model (*.SemanticModel folder) in the repository. Installs
+  Tabular Editor on the runner when it is missing. Needs a Windows
+  runner.
+
+inputs:
+  path:
+    description: >-
+      A *.SemanticModel folder, or a folder to search for them,
+      relative to the repository root. Default: the whole repository.
+    required: false
+    default: "."
+  ruleset:
+    description: >-
+      BPA ruleset JSON, relative to the repository root. Leave empty to
+      use the general ruleset bundled with this action.
+    required: false
+    default: ""
+  tabular-editor-download-url:
+    description: >-
+      URL of the Tabular Editor 2 portable zip. Leave empty for the
+      latest release, or pin one for repeatable results.
+    required: false
+    default: ""
+  python-version:
+    description: >-
+      Python version to set up with actions/setup-python. Leave empty
+      to use the Python already on the runner.
+    required: false
+    default: "3.12"
+
+runs:
+  using: composite
+  steps:
+    - name: Check runner OS
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        echo "::error::Tabular Editor 2 needs a Windows runner. Set runs-on: windows-latest."
+        exit 1
+
+    - name: Set up Python
+      if: inputs.python-version != ''
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run Best Practice Analyzer
+      shell: pwsh
+      env:
+        # Inputs go through env, not inlined, so they can't inject
+        # commands into the script.
+        BPA_PATH: ${{ inputs.path }}
+        BPA_RULESET: ${{ inputs.ruleset }}
+        BPA_SCRIPT: ${{ github.action_path }}/run_bpa.py
+        TABULAR_EDITOR_DOWNLOAD_URL: ${{ inputs.tabular-editor-download-url }}
+      run: |
+        $bpaArgs = @()
+        if ($env:BPA_PATH) { $bpaArgs += @('--path', $env:BPA_PATH) }
+        if ($env:BPA_RULESET) { $bpaArgs += @('--ruleset', $env:BPA_RULESET) }
+        python $env:BPA_SCRIPT @bpaArgs

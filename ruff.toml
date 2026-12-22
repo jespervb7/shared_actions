@@ -1,0 +1,11 @@
+line-length = 79
+target-version = "py39"
+
+[lint]
+select = ["E", "W", "F", "I", "N", "D", "ANN", "UP", "B"]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.pycodestyle]
+max-doc-length = 72

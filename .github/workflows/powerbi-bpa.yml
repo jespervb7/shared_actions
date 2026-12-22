@@ -1,0 +1,67 @@
+name: Power BI Best Practice Analyzer
+
+# Reusable workflow: a thin wrapper that picks a Windows runner, checks
+# out the calling repository and runs the powerbi-bpa composite action.
+#
+# Call it from another repository with:
+#   jobs:
+#     bpa:
+#       uses: jespervb7/shared_actions/.github/workflows/powerbi-bpa.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: >-
+          A *.SemanticModel folder, or a folder to search for them,
+          relative to the repository root. Default: the whole repository.
+        type: string
+        required: false
+        default: "."
+      ruleset:
+        description: >-
+          BPA ruleset JSON, relative to the repository root. Leave empty
+          to use the general ruleset bundled with the action.
+        type: string
+        required: false
+        default: ""
+      tabular-editor-download-url:
+        description: >-
+          URL of the Tabular Editor 2 portable zip. Leave empty for the
+          latest release.
+        type: string
+        required: false
+        default: ""
+      python-version:
+        description: Python version to set up.
+        type: string
+        required: false
+        default: "3.12"
+      runs-on:
+        description: Windows runner label to use.
+        type: string
+        required: false
+        default: windows-latest
+
+permissions:
+  contents: read
+
+jobs:
+  bpa:
+    name: Run Best Practice Analyzer
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # A local "./powerbi-bpa" path would resolve to the CALLER's
+      # repository, so the action is referenced by repo and tag. Move
+      # this tag along with the major version you publish.
+      - name: Run Best Practice Analyzer
+        uses: jespervb7/shared_actions/powerbi-bpa@v1
+        with:
+          path: ${{ inputs.path }}
+          ruleset: ${{ inputs.ruleset }}
+          tabular-editor-download-url: ${{ inputs.tabular-editor-download-url }}
+          python-version: ${{ inputs.python-version }}
