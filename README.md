@@ -56,7 +56,7 @@ jobs:
   bpa:
     runs-on: windows-latest   # required: Tabular Editor 2 is Windows-only
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: jespervb7/shared_actions/powerbi-bpa@v1
         with:
           path: src          # optional
