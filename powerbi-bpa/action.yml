@@ -27,20 +27,17 @@ inputs:
   python-version:
     description: >-
       Python version to set up with actions/setup-python. Leave empty
-      to use the Python already on the runner.
+      (the default) to use the Python already on GitHub's Windows
+      runners, which keeps the log shorter.
     required: false
-    default: "3.12"
+    default: ""
 
 runs:
   using: composite
+  # Every step in a composite action adds start/end markers to the log,
+  # so this action keeps to one step. The script itself reports a
+  # non-Windows runner as an error.
   steps:
-    - name: Check runner OS
-      if: runner.os != 'Windows'
-      shell: bash
-      run: |
-        echo "::error::Tabular Editor 2 needs a Windows runner. Set runs-on: windows-latest."
-        exit 1
-
     - name: Set up Python
       if: inputs.python-version != ''
       uses: actions/setup-python@v5
@@ -51,13 +48,10 @@ runs:
       shell: pwsh
       env:
         # Inputs go through env, not inlined, so they can't inject
-        # commands into the script.
+        # commands into the script. run_bpa.py reads BPA_PATH and
+        # BPA_RULESET as its defaults.
         BPA_PATH: ${{ inputs.path }}
         BPA_RULESET: ${{ inputs.ruleset }}
         BPA_SCRIPT: ${{ github.action_path }}/run_bpa.py
         TABULAR_EDITOR_DOWNLOAD_URL: ${{ inputs.tabular-editor-download-url }}
-      run: |
-        $bpaArgs = @()
-        if ($env:BPA_PATH) { $bpaArgs += @('--path', $env:BPA_PATH) }
-        if ($env:BPA_RULESET) { $bpaArgs += @('--ruleset', $env:BPA_RULESET) }
-        python $env:BPA_SCRIPT @bpaArgs
+      run: python $env:BPA_SCRIPT

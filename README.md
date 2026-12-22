@@ -11,14 +11,18 @@ Reusable GitHub Actions building blocks for my repositories.
 
 Finds every `*.SemanticModel` folder (PBIP, TMDL `definition/` or
 `model.bim`) in the calling repository and runs the BPA ruleset on it
-with Tabular Editor 2. Each model gets its own collapsible log group:
+with Tabular Editor 2. The log has a collapsed setup group, then one
+group per model whose title shows the result:
 
 ```
-▶ Running Best Practice Analyzer (BPA) for Semantic Model: Sales
-▶ Running Best Practice Analyzer (BPA) for Semantic Model: Finance
-INFO: BPA summary: 2 passed, 0 failed.
+▶ Setup: ruleset general_ruleset.json (66 rules), 2 models
+▶ ✅ Sales: 0 errors, 3 warnings, 1 info
+▶ ❌ Finance: 2 errors, 1 warning, 0 info
+INFO: BPA summary (Tabular Editor 2.29.0): 1 passed, 1 failed.
 ```
 
+- A report is written to the run's **Summary** page: a table with the
+  counts per model and a collapsible list of violated rules per model.
 - Rule violations appear as `::warning::` / `::error::` annotations.
 - The run fails if any model has an error-level violation (severity 3),
   can't be loaded, or Tabular Editor fails. Warnings don't fail it.
@@ -67,7 +71,7 @@ Use this when you want your own steps before or after the analysis.
 | `path` | `.` | A `*.SemanticModel` folder, or a folder to search for them |
 | `ruleset` | bundled general ruleset | Your own ruleset JSON, relative to your repository root |
 | `tabular-editor-download-url` | latest release | Pin a Tabular Editor 2 portable zip, e.g. `https://github.com/TabularEditor/TabularEditor/releases/download/2.29.0/TabularEditor.Portable.zip` |
-| `python-version` | `3.12` | Python for `actions/setup-python`; empty uses the runner's Python |
+| `python-version` | empty | Python for `actions/setup-python`; empty uses the Python already on the runner |
 | `runs-on` | `windows-latest` | Reusable workflow only: the Windows runner label |
 
 ### Running locally
@@ -85,6 +89,7 @@ Environment variables (optional):
 |---|---|
 | `TABULAR_EDITOR_PATH` | `TabularEditor.exe` or its folder, if it isn't on `PATH` or in Program Files |
 | `TABULAR_EDITOR_DOWNLOAD_URL` | Portable zip to install in CI (set by the action input) |
+| `BPA_PATH` / `BPA_RULESET` | Defaults for `--path` / `--ruleset` (set by the action inputs) |
 
 ## Versioning
 

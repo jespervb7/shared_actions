@@ -33,10 +33,12 @@ on:
         required: false
         default: ""
       python-version:
-        description: Python version to set up.
+        description: >-
+          Python version to set up. Leave empty to use the runner's
+          Python.
         type: string
         required: false
-        default: "3.12"
+        default: ""
       runs-on:
         description: Windows runner label to use.
         type: string

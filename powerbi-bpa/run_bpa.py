@@ -15,12 +15,17 @@ Steps:
 Relative ``--path`` and ``--ruleset`` values are taken from the current
 working directory, so the script works from a shared location.
 
-In GitHub Actions each model's output is wrapped in its own
-``::group::``, and Tabular Editor emits ``::warning::``/``::error::``
-annotations. Locally plain headers are printed instead. The exit
-code is non-zero if any model fails.
+Output:
+
+* A collapsed "Setup" group, then one group per model whose title
+  shows the result, e.g. ``Sales: 0 errors, 2 warnings, 1 info``.
+* In GitHub Actions, warnings and errors become annotations and a
+  Markdown report is written to the job summary.
+* The exit code is non-zero if any model has an error-level
+  violation, can't be loaded, or Tabular Editor fails.
 
 Environment variables (all optional):
+    BPA_PATH / BPA_RULESET: Defaults for ``--path`` / ``--ruleset``.
     TABULAR_EDITOR_PATH: ``TabularEditor.exe`` or its folder.
     TABULAR_EDITOR_DOWNLOAD_URL: Portable zip to install in CI.
     CI / GITHUB_ACTIONS / TF_BUILD: Set by CI systems; used to decide
@@ -35,8 +40,10 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +52,7 @@ import urllib.request
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -68,6 +76,68 @@ TE_DEFAULT_URL = (
 )
 TE_TIMEOUT_SECONDS = 600
 
+SEVERITIES = ("error", "warning", "info")
+# Tabular Editor's banner and progress lines, dropped from the output.
+TE_NOISE = re.compile(
+    r"^(Tabular Editor \d.*|-+|=+|Loading model\.\.\."
+    r"|Running Best Practice Analyzer\.\.\.)?$"
+)
+TE_VERSION = re.compile(r"^Tabular Editor (\d+(?:\.\d+)+)")
+VIOLATION = re.compile(r'^(?P<object>.*?) violates rule "(?P<rule>.*)"$')
+
+
+@dataclass
+class Violation:
+    """One BPA rule violation reported by Tabular Editor."""
+
+    severity: str
+    text: str
+    object: str = ""
+    rule: str = ""
+
+
+@dataclass
+class ModelResult:
+    """The outcome of analyzing one semantic model."""
+
+    name: str
+    violations: list[Violation] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+    exit_code: int = 0
+
+    def count(self, severity: str) -> int:
+        """Count the violations of one severity.
+
+        Args:
+            severity: ``error``, ``warning`` or ``info``.
+
+        Returns:
+            The number of violations with that severity.
+        """
+        return sum(v.severity == severity for v in self.violations)
+
+    @property
+    def passed(self) -> bool:
+        """Whether the model has no errors and Tabular Editor succeeded.
+
+        Returns:
+            ``True`` if the model passed.
+        """
+        return self.exit_code == 0 and self.count("error") == 0
+
+    def counts_text(self) -> str:
+        """Describe the violation counts, e.g. ``0 errors, 1 warning``.
+
+        Returns:
+            The counts for every severity, comma separated.
+        """
+        parts = []
+        for severity in SEVERITIES:
+            n = self.count(severity)
+            plural = severity != "info" and n != 1
+            parts.append(f"{n} {severity}{'s' if plural else ''}")
+        return ", ".join(parts)
+
 
 def is_ci() -> bool:
     """Tell whether the script runs on a CI/CD agent.
@@ -89,6 +159,15 @@ def is_github_actions() -> bool:
     return os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
 
 
+def is_azure_devops() -> bool:
+    """Tell whether the script runs in Azure DevOps Pipelines.
+
+    Returns:
+        ``True`` when ``TF_BUILD`` is ``true``.
+    """
+    return os.environ.get("TF_BUILD", "").lower() == "true"
+
+
 def emit(line: str) -> None:
     """Write a raw line to stdout, unprefixed.
 
@@ -100,6 +179,23 @@ def emit(line: str) -> None:
     """
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
+
+
+def emit_issue(severity: str, text: str) -> None:
+    """Report a warning or error in the format of the current CI.
+
+    Args:
+        severity: ``error``, ``warning`` or ``info``.
+        text: The message.
+    """
+    if severity == "info":
+        emit(text)
+    elif is_github_actions():
+        emit(f"::{severity}::{text}")
+    elif is_azure_devops():
+        emit(f"##vso[task.logissue type={severity}]{text}")
+    else:
+        emit(f"{severity.upper()}: {text}")
 
 
 @contextmanager
@@ -114,6 +210,8 @@ def log_group(title: str) -> Iterator[None]:
     """
     if is_github_actions():
         emit(f"::group::{title}")
+    elif is_azure_devops():
+        emit(f"##[group]{title}")
     else:
         emit(f"\n=== {title} ===")
     try:
@@ -121,6 +219,55 @@ def log_group(title: str) -> Iterator[None]:
     finally:
         if is_github_actions():
             emit("::endgroup::")
+        elif is_azure_devops():
+            emit("##[endgroup]")
+
+
+class _ListHandler(logging.Handler):
+    """Logging handler that keeps records in memory."""
+
+    def __init__(self) -> None:
+        """Create an empty handler."""
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Store a record.
+
+        Args:
+            record: The record to keep.
+        """
+        self.records.append(record)
+
+
+@contextmanager
+def held_logs() -> Iterator[list[logging.LogRecord]]:
+    """Hold back log records so they can be printed later.
+
+    Used to print setup messages inside a group whose title is only
+    known once setup has finished.
+
+    Yields:
+        The list the held records are collected in.
+    """
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    holder = _ListHandler()
+    root.handlers = [holder]
+    try:
+        yield holder.records
+    finally:
+        root.handlers = saved
+
+
+def replay(records: list[logging.LogRecord]) -> None:
+    """Print held log records through the normal handlers.
+
+    Args:
+        records: Records collected by :func:`held_logs`.
+    """
+    for record in records:
+        logging.getLogger().handle(record)
 
 
 def _resolve_exe(candidate: Path) -> Path | None:
@@ -226,7 +373,10 @@ def ensure_tabular_editor() -> Path:
             Windows.
     """
     if os.name != "nt":
-        raise RuntimeError("Tabular Editor 2 needs a Windows machine.")
+        raise RuntimeError(
+            "Tabular Editor 2 needs a Windows machine. "
+            "Use runs-on: windows-latest."
+        )
     exe = find_tabular_editor()
     if exe:
         logger.info("Tabular Editor found: %s", exe)
@@ -237,6 +387,23 @@ def ensure_tabular_editor() -> Path:
         f"{TE_EXE_NAME} not found. Install Tabular Editor 2 manually, "
         f"or set {TE_PATH_VAR} to its location."
     )
+
+
+def count_rules(ruleset: Path) -> int | None:
+    """Count the rules in a ruleset file, for display only.
+
+    Args:
+        ruleset: Path to the ruleset JSON.
+
+    Returns:
+        The number of rules, or ``None`` if the file can't be read as
+        a JSON array.
+    """
+    try:
+        rules = json.loads(ruleset.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return len(rules) if isinstance(rules, list) else None
 
 
 def find_models(path: Path) -> list[Path]:
@@ -286,47 +453,196 @@ def model_source(model_dir: Path) -> Path | None:
     return None
 
 
-def run_bpa(exe: Path, source: Path, ruleset: Path) -> bool:
-    """Run the Best Practice Analyzer on one model.
+def parse_line(line: str) -> Violation | None:
+    """Turn one line of Tabular Editor output into a violation.
 
-    Tabular Editor's output is streamed to stdout as is, so its
-    workflow annotations reach the CI log.
+    Tabular Editor runs with ``-G``, which prefixes warnings and
+    errors with ``::warning::``/``::error::``; plain violation lines
+    are informational.
+
+    Args:
+        line: A line of output.
+
+    Returns:
+        The violation, or ``None`` if the line isn't one.
+    """
+    severity = "info"
+    for level in ("error", "warning"):
+        prefix = f"::{level}::"
+        if line.startswith(prefix):
+            severity = level
+            line = line[len(prefix) :].strip()
+            break
+    match = VIOLATION.match(line)
+    if match:
+        return Violation(
+            severity, line, match["object"].strip(), match["rule"]
+        )
+    if severity != "info":
+        # A warning or error that isn't a rule violation, such as a
+        # model that fails to load.
+        return Violation(severity, line)
+    return None
+
+
+def run_bpa(
+    exe: Path, name: str, source: Path, ruleset: Path
+) -> tuple[ModelResult, str | None]:
+    """Run the Best Practice Analyzer on one model.
 
     Args:
         exe: Path to ``TabularEditor.exe``.
+        name: The model's display name.
         source: The model's ``definition`` folder or ``model.bim``.
         ruleset: Path to the BPA ruleset JSON.
 
     Returns:
-        ``True`` if the model passed (no error-level violations).
+        The model's result and the Tabular Editor version, if it was
+        printed.
     """
-    command = [str(exe), str(source), "-A", str(ruleset)]
-    if is_github_actions():
-        command.append("-G")
-    elif os.environ.get("TF_BUILD", "").lower() == "true":
-        command.append("-V")
+    result = ModelResult(name)
+    version = None
+    command = [str(exe), str(source), "-A", str(ruleset), "-G"]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        result.exit_code = -1
+        result.violations.append(
+            Violation("error", f"Tabular Editor timed out on {name}.")
+        )
+        return result, None
 
-    has_errors = False
-    with subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ) as process:
-        for line in process.stdout or ():
-            line = line.rstrip()
-            emit(line)
-            if line.startswith(("::error", "##vso[task.logissue type=error")):
-                has_errors = True
-        try:
-            process.wait(timeout=TE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            logger.error("Tabular Editor timed out on %s", source)
-            return False
-    return process.returncode == 0 and not has_errors
+    result.exit_code = completed.returncode
+    output = (completed.stdout or "") + (completed.stderr or "")
+    for raw in output.splitlines():
+        line = raw.strip()
+        found = TE_VERSION.match(line)
+        if found:
+            version = found[1]
+        if TE_NOISE.match(line):
+            continue
+        violation = parse_line(line)
+        if violation:
+            result.violations.append(violation)
+        else:
+            result.messages.append(line)
+    if result.exit_code != 0 and not result.count("error"):
+        result.violations.append(
+            Violation(
+                "error",
+                f"Tabular Editor exited with code {result.exit_code}.",
+            )
+        )
+    return result, version
+
+
+def print_result(result: ModelResult) -> None:
+    """Print one model's result as a group titled with its outcome.
+
+    Args:
+        result: The model's result.
+    """
+    if is_github_actions():
+        icon = "✅" if result.passed else "❌"
+    else:
+        icon = "PASS" if result.passed else "FAIL"
+    with log_group(f"{icon} {result.name}: {result.counts_text()}"):
+        for message in result.messages:
+            emit(message)
+        for severity in SEVERITIES:
+            for violation in result.violations:
+                if violation.severity == severity:
+                    emit_issue(severity, violation.text)
+        if not result.violations and not result.messages:
+            emit("No rule violations.")
+
+
+def _md(text: str) -> str:
+    """Escape text for a Markdown table cell.
+
+    Args:
+        text: The raw text.
+
+    Returns:
+        The text with pipes and angle brackets escaped.
+    """
+    return text.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def build_summary(
+    results: list[ModelResult], ruleset: Path, version: str | None
+) -> str:
+    """Build the Markdown report for the GitHub job summary.
+
+    Args:
+        results: One result per model.
+        ruleset: The ruleset that was used.
+        version: The Tabular Editor version, if known.
+
+    Returns:
+        The Markdown text.
+    """
+    icons = {"error": "🔴", "warning": "🟡", "info": "🔵"}
+    failed = sum(not r.passed for r in results)
+    te = f"Tabular Editor {version}" if version else "Tabular Editor"
+    lines = [
+        "## Best Practice Analyzer",
+        "",
+        f"{te} · ruleset `{ruleset.name}` · {len(results)} models: "
+        f"**{len(results) - failed} passed, {failed} failed**",
+        "",
+        "| | Semantic model | 🔴 Errors | 🟡 Warnings | 🔵 Info |",
+        "|---|---|--:|--:|--:|",
+    ]
+    for r in results:
+        icon = "✅" if r.passed else "❌"
+        lines.append(
+            f"| {icon} | {_md(r.name)} | {r.count('error')} "
+            f"| {r.count('warning')} | {r.count('info')} |"
+        )
+    for r in results:
+        if not r.violations:
+            continue
+        lines += [
+            "",
+            f"<details><summary><b>{_md(r.name)}</b>: "
+            f"{r.counts_text()}</summary>",
+            "",
+            "| Severity | Object | Rule |",
+            "|---|---|---|",
+        ]
+        for severity in SEVERITIES:
+            for v in r.violations:
+                if v.severity != severity:
+                    continue
+                rule = v.rule or v.text
+                lines.append(
+                    f"| {icons[severity]} {severity} "
+                    f"| {_md(v.object)} | {_md(rule)} |"
+                )
+        lines += ["", "</details>"]
+    return "\n".join(lines) + "\n"
+
+
+def write_summary(markdown: str) -> None:
+    """Append Markdown to the GitHub job summary, if there is one.
+
+    Args:
+        markdown: The text to append.
+    """
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_file:
+        return
+    with open(summary_file, "a", encoding="utf-8") as handle:
+        handle.write(markdown)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -344,19 +660,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--path",
         type=Path,
-        default=Path(),
+        default=Path(os.environ.get("BPA_PATH") or "."),
         help=(
             "A *.SemanticModel folder or a folder to search for them. "
-            "Default: the current working directory."
+            "Default: BPA_PATH, else the current working directory."
         ),
     )
     parser.add_argument(
         "--ruleset",
         type=Path,
-        default=DEFAULT_RULESET,
-        help="BPA ruleset JSON. Default: the bundled general ruleset.",
+        default=Path(os.environ.get("BPA_RULESET") or DEFAULT_RULESET),
+        help=(
+            "BPA ruleset JSON. Default: BPA_RULESET, else the bundled "
+            "general ruleset."
+        ),
     )
     return parser.parse_args(argv)
+
+
+def setup(args: argparse.Namespace) -> tuple[Path, Path, list[Path]]:
+    """Find Tabular Editor, the ruleset and the models.
+
+    Args:
+        args: The parsed command-line arguments.
+
+    Returns:
+        The Tabular Editor exe, the ruleset and the model folders.
+
+    Raises:
+        FileNotFoundError: If the ruleset or models are missing.
+    """
+    path = args.path.resolve()
+    ruleset = args.ruleset.resolve()
+    exe = ensure_tabular_editor()
+    if not ruleset.is_file():
+        raise FileNotFoundError(f"BPA ruleset not found: {ruleset}")
+    logger.info("BPA ruleset found: %s", ruleset)
+    models = find_models(path)
+    if not models:
+        raise FileNotFoundError(f"No *.SemanticModel folders in {path}")
+    for model in models:
+        logger.info("Model found: %s", model)
+    return exe, ruleset, models
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,43 +713,59 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         ``0`` if every model passed, otherwise ``1``.
     """
+    # Group titles and the summary use emoji; don't let a Windows
+    # code page crash the run.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     log_format = "%(levelname)s: %(message)s"
     out = sys.stdout
     logging.basicConfig(level=logging.INFO, format=log_format, stream=out)
     args = parse_args(argv)
-    path = args.path.resolve()
-    ruleset = args.ruleset.resolve()
 
-    try:
-        exe = ensure_tabular_editor()
-        if not ruleset.is_file():
-            raise FileNotFoundError(f"BPA ruleset not found: {ruleset}")
-        logger.info("BPA ruleset found: %s", ruleset)
-        models = find_models(path)
-    except (RuntimeError, FileNotFoundError, OSError) as exc:
-        logger.error("%s", exc)
+    error: Exception | None = None
+    with held_logs() as setup_logs:
+        try:
+            exe, ruleset, models = setup(args)
+        except (RuntimeError, OSError) as exc:
+            error = exc
+    if error is not None:
+        replay(setup_logs)
+        emit_issue("error", str(error))
         return 1
 
-    if not models:
-        logger.error("No *.SemanticModel folders found under %s", path)
-        return 1
+    rules = count_rules(ruleset)
+    rules_text = f" ({rules} rules)" if rules is not None else ""
+    noun = "model" if len(models) == 1 else "models"
+    title = f"Setup: ruleset {ruleset.name}{rules_text}, {len(models)} {noun}"
+    with log_group(title):
+        replay(setup_logs)
 
-    failed: list[str] = []
-    title = "Running Best Practice Analyzer (BPA) for Semantic Model"
+    results: list[ModelResult] = []
+    version = None
     for model_dir in models:
         name = model_dir.name.removesuffix(".SemanticModel")
-        with log_group(f"{title}: {name}"):
-            source = model_source(model_dir)
-            if source is None:
-                logger.error("No definition/ or model.bim in %s", name)
-                failed.append(name)
-            elif not run_bpa(exe, source, ruleset):
-                failed.append(name)
+        source = model_source(model_dir)
+        if source is None:
+            result = ModelResult(name, exit_code=1)
+            message = f"No definition/ or model.bim in {name}"
+            result.violations.append(Violation("error", message))
+        else:
+            result, found_version = run_bpa(exe, name, source, ruleset)
+            version = version or found_version
+        print_result(result)
+        results.append(result)
 
-    passed = len(models) - len(failed)
-    logger.info("BPA summary: %d passed, %d failed.", passed, len(failed))
+    failed = [r.name for r in results if not r.passed]
+    te = f"Tabular Editor {version}" if version else "Tabular Editor"
+    logger.info(
+        "BPA summary (%s): %d passed, %d failed.",
+        te,
+        len(results) - len(failed),
+        len(failed),
+    )
     for name in failed:
-        logger.error("Failed: %s", name)
+        emit_issue("error", f"BPA failed for semantic model: {name}")
+    write_summary(build_summary(results, ruleset, version))
     return 1 if failed else 0
 
 
