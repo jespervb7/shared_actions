@@ -82,6 +82,11 @@ model must be analyzed.
 
 Violations below severity 3 are reported but don't fail the run.
 
+On GitHub, the run's Summary page has a table with the errors, warnings
+and infos per model, and a list of the findings in each model. Errors
+and warnings also appear there as annotations, but GitHub limits how many
+it shows and they don't name the model.
+
 ## Tabular Editor version
 
 In CI, the action downloads a pinned version and checks its SHA256, so

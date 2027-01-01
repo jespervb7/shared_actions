@@ -6,6 +6,9 @@ BPA runs through the Tabular Editor 2 command line. Rules per model:
 1. <model folder>/best_practices_semantic_model.json, if present.
 2. Otherwise .github/config/best_practices_semantic_model.json.
 
+On GitHub Actions, the findings per model are also written to the job
+summary.
+
 Exit codes:
     0: All analyzed models passed.
     1: BPA failed for at least one model.
@@ -16,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +30,7 @@ import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 RULES_FILE_NAME = "best_practices_semantic_model.json"
 GENERAL_RULES_PATH = Path(".github/config") / RULES_FILE_NAME
@@ -57,9 +63,30 @@ TE2_URL = (
 )
 TE2_SHA256 = "C0D3A7ABDA4572BAAF3AEEDF9CB342CE7AD4D9840E6438D6B13DF02267D308A4"
 
+SEVERITIES = ("error", "warning", "info")
+VIOLATION = re.compile(r'^(?P<object>.*?) violates rule "(?P<rule>.*)"$')
+# GitHub rejects a job summary over 1 MiB, so very long lists are cut.
+MAX_SUMMARY_FINDINGS = 2000
+
 
 class ConfigError(Exception):
     """Setup problem that makes the check impossible or unreliable."""
+
+
+class Finding(NamedTuple):
+    """One rule violation or error reported by Tabular Editor."""
+
+    severity: str
+    object: str
+    rule: str
+
+
+class ModelResult(NamedTuple):
+    """The outcome of analyzing one semantic model."""
+
+    name: str
+    passed: bool
+    findings: list[Finding]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -350,7 +377,7 @@ def ci_flags() -> list[str]:
 
 def run_bpa(
     tabular_editor: str, source: Path, rules: Path, timeout: int
-) -> bool:
+) -> tuple[bool, str]:
     """Run BPA on one model and print the Tabular Editor output.
 
     Args:
@@ -360,7 +387,7 @@ def run_bpa(
         timeout: Seconds before the model counts as failed.
 
     Returns:
-        True if Tabular Editor exited with code 0.
+        Whether Tabular Editor exited with code 0, and its output.
 
     Raises:
         ConfigError: If Tabular Editor cannot be started.
@@ -376,14 +403,124 @@ def run_bpa(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        print(f"Tabular Editor did not finish within {timeout} seconds.")
-        return False
+        message = f"Tabular Editor did not finish within {timeout} seconds."
+        print(message)
+        return False, f"::error::{message}"
     except OSError as error:
         raise ConfigError(
             f"Could not start Tabular Editor: {error}"
         ) from error
     print(result.stdout, end="", flush=True)
-    return result.returncode == 0
+    return result.returncode == 0, result.stdout
+
+
+def parse_findings(output: str) -> list[Finding]:
+    """Read the findings from Tabular Editor's GitHub Actions output.
+
+    Errors and warnings start with "::error::" or "::warning::".
+    Violations of rules with a lower severity have no prefix.
+
+    Args:
+        output: What Tabular Editor printed with the -G flag.
+
+    Returns:
+        The findings in the order they were printed.
+    """
+    findings: list[Finding] = []
+    for line in output.splitlines():
+        severity, text = "info", line.strip()
+        for level in ("error", "warning"):
+            if text.startswith(f"::{level}::"):
+                severity, text = level, text[len(level) + 4 :].strip()
+        match = VIOLATION.match(text)
+        if match:
+            findings.append(Finding(severity, match["object"], match["rule"]))
+        elif severity != "info":
+            # Not a violation, e.g. a model that can't be loaded.
+            findings.append(Finding(severity, "", text))
+    return findings
+
+
+def escape_markdown(text: str) -> str:
+    """Escape text so that a Markdown table cell shows it literally.
+
+    Args:
+        text: Text from a model or a rule.
+
+    Returns:
+        The escaped text.
+    """
+    return re.sub(r"([\\`*_\[\]<>|~&])", r"\\\1", text)
+
+
+def build_summary(results: list[ModelResult], skipped: list[str]) -> str:
+    """Build the report for the GitHub job summary.
+
+    Args:
+        results: The analyzed models.
+        skipped: Names of models without a rules file.
+
+    Returns:
+        Markdown with the counts per model and a list of the findings.
+    """
+    lines = [
+        "## Best Practice Analyzer",
+        "",
+        "| Semantic model | Result | Errors | Warnings | Info |",
+        "|---|---|--:|--:|--:|",
+    ]
+    for result in results:
+        found = [finding.severity for finding in result.findings]
+        counts = " | ".join(str(found.count(level)) for level in SEVERITIES)
+        outcome = "✅ Passed" if result.passed else "❌ Failed"
+        name = escape_markdown(result.name)
+        lines.append(f"| {name} | {outcome} | {counts} |")
+    for name in skipped:
+        lines.append(
+            f"| {escape_markdown(name)} | ⚠️ Skipped: no rules file | | | |"
+        )
+
+    room = MAX_SUMMARY_FINDINGS
+    for result in results:
+        if not result.findings:
+            continue
+        findings = sorted(
+            result.findings,
+            key=lambda finding: SEVERITIES.index(finding.severity),
+        )
+        noun = "finding" if len(findings) == 1 else "findings"
+        lines += [
+            "",
+            f"<details><summary>{html.escape(result.name)}: "
+            f"{len(findings)} {noun}</summary>",
+            "",
+            "| Severity | Object | Rule |",
+            "|---|---|---|",
+        ]
+        for finding in findings[:room]:
+            cells = map(escape_markdown, finding)
+            lines.append(f"| {' | '.join(cells)} |")
+        if len(findings) > room:
+            lines += [
+                "",
+                "The list is cut off here. The log has the rest.",
+            ]
+        room = max(0, room - len(findings))
+        lines += ["", "</details>"]
+    return "\n".join(lines) + "\n"
+
+
+def write_summary(results: list[ModelResult], skipped: list[str]) -> None:
+    """Add the report to the job summary when running on GitHub.
+
+    Args:
+        results: The analyzed models.
+        skipped: Names of models without a rules file.
+    """
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(build_summary(results, skipped))
 
 
 def run(args: argparse.Namespace) -> int:
@@ -423,9 +560,8 @@ def run(args: argparse.Namespace) -> int:
 
     models = find_models(search_root, args.include or DEFAULT_PATTERNS)
 
-    failed: list[str] = []
+    results: list[ModelResult] = []
     skipped: list[str] = []
-    analyzed = 0
     for folder, source in models:
         if folder.is_relative_to(root):
             name = folder.relative_to(root).as_posix()
@@ -444,17 +580,18 @@ def run(args: argparse.Namespace) -> int:
 
         origin = "model" if rules == local_rules else "general"
         print(f"\n=== {name} ({origin} rules) ===", flush=True)
-        analyzed += 1
-        if not run_bpa(tabular_editor, source, rules, args.timeout):
-            failed.append(name)
+        passed, output = run_bpa(tabular_editor, source, rules, args.timeout)
+        results.append(ModelResult(name, passed, parse_findings(output)))
 
+    failed = [result.name for result in results if not result.passed]
     print(
-        f"\nAnalyzed: {analyzed}, failed: {len(failed)}, "
+        f"\nAnalyzed: {len(results)}, failed: {len(failed)}, "
         f"skipped: {len(skipped)}"
     )
     for name in failed:
         print(f"  FAILED: {name}")
-    if not analyzed:
+    write_summary(results, skipped)
+    if not results:
         raise ConfigError("No semantic model was analyzed.")
     return 1 if failed else 0
 
