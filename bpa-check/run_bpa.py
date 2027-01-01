@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Run the Best Practice Analyzer (BPA) on a repo's semantic models.
+
+BPA runs through the Tabular Editor 2 command line. Rules per model:
+
+1. <model folder>/best_practices_semantic_model.json, if present.
+2. Otherwise .github/config/best_practices_semantic_model.json.
+
+Exit codes:
+    0: All analyzed models passed.
+    1: BPA failed for at least one model.
+    2: Setup or configuration error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+RULES_FILE_NAME = "best_practices_semantic_model.json"
+GENERAL_RULES_PATH = Path(".github/config") / RULES_FILE_NAME
+DEFAULT_PATTERNS = ["**/*.SemanticModel"]
+# TODO: replace with the link to the team's own work instruction. Until
+# then it points to the README section that explains the rules file.
+WORKINSTRUCTION_URL = (
+    "https://github.com/jespervb7/shared_actions/blob/main/"
+    "bpa-check/README.md#rules-files"
+)
+
+# Pinned portable release of Tabular Editor 2. It is pinned so that
+# every run uses the same, checked binary.
+#
+# To install a newer version with --install-te2, change TE2_VERSION and
+# TE2_SHA256 together:
+#   1. Open https://github.com/TabularEditor/TabularEditor/releases and
+#      take the version number of the release you want.
+#   2. Copy the SHA256 listed under "Portable version" (the .zip, not
+#      the .msi installer).
+#   3. If no SHA256 is listed, download the zip from TE2_URL and compute
+#      it:
+#        PowerShell: (Get-FileHash <zip> -Algorithm SHA256).Hash
+#        Linux/macOS: sha256sum <zip>
+#      This only pins the file you downloaded, so download it from the
+#      official address above.
+TE2_VERSION = "2.29.0"
+TE2_URL = (
+    f"https://cdn.tabulareditor.com/files/TabularEditor.{TE2_VERSION}.zip"
+)
+TE2_SHA256 = "C0D3A7ABDA4572BAAF3AEEDF9CB342CE7AD4D9840E6438D6B13DF02267D308A4"
+
+
+class ConfigError(Exception):
+    """Setup problem that makes the check impossible or unreliable."""
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line.
+
+    Args:
+        argv: Arguments without the program name. None reads sys.argv.
+
+    Returns:
+        The parsed options. Exits with code 2 on invalid arguments.
+    """
+    parser = argparse.ArgumentParser(description="Run BPA on semantic models.")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path.cwd(),
+        help="Repository root (default: current directory).",
+    )
+    parser.add_argument(
+        "--folder",
+        type=Path,
+        help="Only search this folder (relative to --root), "
+        "e.g. the managed folder.",
+    )
+    parser.add_argument(
+        "--include",
+        action="append",
+        metavar="GLOB",
+        help="Glob for semantic model folders, relative to the search folder. "
+        "Repeatable. Default: **/*.SemanticModel",
+    )
+    parser.add_argument(
+        "--skip-general-rules-check",
+        action="store_true",
+        help=f"Do not require {GENERAL_RULES_PATH.as_posix()}. Models without "
+        "any rules file are then skipped with a warning.",
+    )
+    parser.add_argument(
+        "--tabular-editor",
+        default=os.environ.get("TABULAR_EDITOR_PATH"),
+        help="TabularEditor.exe or its folder (or set TABULAR_EDITOR_PATH). "
+        "Default: look on PATH and in Program Files.",
+    )
+    parser.add_argument(
+        "--install-te2",
+        action="store_true",
+        help=f"Download Tabular Editor {TE2_VERSION} (portable) "
+        "if it is not found. Meant for CI; without it, nothing is "
+        "ever downloaded.",
+    )
+    parser.add_argument(
+        "--te2-url",
+        default=TE2_URL,
+        help="Download location, e.g. an internal mirror. "
+        "The SHA256 must match.",
+    )
+    parser.add_argument("--workinstruction-url", default=WORKINSTRUCTION_URL)
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        help="Seconds per model (default: 600).",
+    )
+    return parser.parse_args(argv)
+
+
+def validate_rules_file(path: Path) -> None:
+    """Check that a rules file is usable before Tabular Editor reads it.
+
+    A broken or empty file must not lead to a run that passes silently.
+
+    Args:
+        path: BPA rules file in JSON format.
+
+    Raises:
+        ConfigError: If the file is unreadable, is not a non-empty JSON
+            array, or holds a rule without an ID.
+    """
+    try:
+        rules = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ConfigError(f"Cannot read rules file {path}: {error}") from error
+    if not isinstance(rules, list) or not rules:
+        raise ConfigError(
+            f"Rules file {path} must be a non-empty JSON array of BPA rules."
+        )
+    if not all(isinstance(rule, dict) and rule.get("ID") for rule in rules):
+        raise ConfigError(
+            f"Every rule in {path} must be an object with an 'ID'."
+        )
+
+
+def model_source(folder: Path) -> Path | None:
+    """Find what Tabular Editor has to load for a semantic model.
+
+    Args:
+        folder: Candidate semantic model folder.
+
+    Returns:
+        The TMDL "definition" folder or the model.bim file, or None if
+        the folder is not a semantic model.
+    """
+    if (folder / "definition" / "model.tmdl").is_file():
+        return folder / "definition"
+    if (folder / "model.bim").is_file():
+        return folder / "model.bim"
+    return None
+
+
+def find_models(
+    search_root: Path, patterns: list[str]
+) -> list[tuple[Path, Path]]:
+    """Find the semantic models that match the glob patterns.
+
+    Args:
+        search_root: Folder the patterns are relative to.
+        patterns: Glob patterns for semantic model folders.
+
+    Returns:
+        Sorted (model folder, source to load) pairs without duplicates.
+
+    Raises:
+        ConfigError: If a pattern matches no semantic model.
+    """
+    models: dict[Path, Path] = {}
+    for pattern in patterns:
+        matches = 0
+        for folder in search_root.glob(pattern):
+            source = model_source(folder) if folder.is_dir() else None
+            if source:
+                models[folder.resolve()] = source.resolve()
+                matches += 1
+        # A typo in a pattern must not result in a green pipeline.
+        if not matches:
+            raise ConfigError(
+                f"No semantic model found for pattern '{pattern}' "
+                f"in {search_root}."
+            )
+    return sorted(models.items())
+
+
+def install_tabular_editor(url: str, timeout: int = 120) -> str:
+    """Download the pinned portable Tabular Editor 2 into a user cache.
+
+    An existing install of the pinned version is reused without
+    downloading.
+
+    Args:
+        url: Location of the portable zip.
+        timeout: Seconds to wait on the connection.
+
+    Returns:
+        Path to TabularEditor.exe.
+
+    Raises:
+        ConfigError: If the download fails, the SHA256 does not match or
+            the zip does not contain TabularEditor.exe.
+    """
+    base = (
+        Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
+        / "TabularEditor2"
+    )
+    target = base / TE2_VERSION
+    exe = target / "TabularEditor.exe"
+    if exe.is_file():
+        return str(exe)
+
+    print(f"Installing Tabular Editor {TE2_VERSION} from {url}", flush=True)
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=base) as temp:
+            archive = Path(temp) / "te2.zip"
+            with (
+                urllib.request.urlopen(url, timeout=timeout) as response,
+                archive.open("wb") as file,
+            ):
+                shutil.copyfileobj(response, file)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            if digest.lower() != TE2_SHA256.lower():
+                raise ConfigError(
+                    f"SHA256 mismatch for {url}: got {digest}. "
+                    "Nothing was installed."
+                )
+            unpacked = Path(temp) / "unpacked"
+            with zipfile.ZipFile(archive) as zip_file:
+                zip_file.extractall(unpacked)
+            if not (unpacked / "TabularEditor.exe").is_file():
+                raise ConfigError(
+                    f"TabularEditor.exe is not in the download from {url}."
+                )
+            # Move into place last, so a broken install is never
+            # picked up later.
+            shutil.rmtree(target, ignore_errors=True)
+            unpacked.rename(target)
+    except (OSError, zipfile.BadZipFile) as error:
+        raise ConfigError(
+            f"Could not install Tabular Editor 2: {error}"
+        ) from error
+    return str(exe)
+
+
+def find_tabular_editor() -> str | None:
+    """Look for a manually installed Tabular Editor 2.
+
+    Returns:
+        Path to TabularEditor.exe on PATH or in the default install
+        folder in Program Files, or None if it is in neither.
+    """
+    on_path = shutil.which("TabularEditor.exe")
+    if on_path:
+        return on_path
+    for variable in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(variable)
+        if base:
+            exe = Path(base) / "Tabular Editor" / "TabularEditor.exe"
+            if exe.is_file():
+                return str(exe)
+    return None
+
+
+def check_tabular_editor(value: str | None, timeout: int = 60) -> str:
+    """Check that Tabular Editor 2 exists and actually starts.
+
+    Args:
+        value: TabularEditor.exe or the folder it is in. None means that
+            no install was found.
+        timeout: Seconds to wait for the usage text.
+
+    Returns:
+        Full path to the executable.
+
+    Raises:
+        ConfigError: If it is not found, does not start, does not
+            respond in time or does not print the Tabular Editor usage
+            text.
+    """
+    hint = (
+        "Install Tabular Editor 2 manually. If it is not in the default "
+        "folder, pass --tabular-editor <path to TabularEditor.exe> or set "
+        "TABULAR_EDITOR_PATH. In CI, --install-te2 downloads it."
+    )
+    if value and Path(value).is_dir():
+        value = str(Path(value) / "TabularEditor.exe")
+    path = shutil.which(value) if value else None
+    if not path:
+        where = value or "not on PATH or in Program Files"
+        raise ConfigError(f"Tabular Editor 2 not found: {where}. {hint}")
+    try:
+        # '/?' only prints the command line usage.
+        result = subprocess.run(
+            [path, "/?"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ConfigError(
+            f"{path} did not respond within {timeout} seconds. "
+            f"Is this the TE2 "
+            f"executable? {hint}"
+        ) from error
+    except OSError as error:
+        raise ConfigError(
+            f"Could not start {path}: {error}. {hint}"
+        ) from error
+    if "tabulareditor" not in result.stdout.lower():
+        raise ConfigError(
+            f"{path} did not return the Tabular Editor 2 usage text "
+            f"(exit code {result.returncode}). {hint}"
+        )
+    return path
+
+
+def ci_flags() -> list[str]:
+    """Pick the Tabular Editor logging flag for the current CI system.
+
+    Returns:
+        ["-V"] on Azure DevOps, ["-G"] on GitHub Actions, otherwise [].
+    """
+    if os.environ.get("TF_BUILD"):
+        return ["-V"]
+    if os.environ.get("GITHUB_ACTIONS"):
+        return ["-G"]
+    return []
+
+
+def run_bpa(
+    tabular_editor: str, source: Path, rules: Path, timeout: int
+) -> bool:
+    """Run BPA on one model and print the Tabular Editor output.
+
+    Args:
+        tabular_editor: Path to TabularEditor.exe.
+        source: TMDL "definition" folder or model.bim file.
+        rules: BPA rules file to apply.
+        timeout: Seconds before the model counts as failed.
+
+    Returns:
+        True if Tabular Editor exited with code 0.
+
+    Raises:
+        ConfigError: If Tabular Editor cannot be started.
+    """
+    command = [tabular_editor, str(source), "-A", str(rules), *ci_flags()]
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"Tabular Editor did not finish within {timeout} seconds.")
+        return False
+    except OSError as error:
+        raise ConfigError(
+            f"Could not start Tabular Editor: {error}"
+        ) from error
+    print(result.stdout, end="", flush=True)
+    return result.returncode == 0
+
+
+def run(args: argparse.Namespace) -> int:
+    """Check the setup, analyze the matching models, print a summary.
+
+    Args:
+        args: Options from parse_args.
+
+    Returns:
+        1 if any model failed, otherwise 0.
+
+    Raises:
+        ConfigError: If the setup is invalid or no model was analyzed.
+    """
+    executable = args.tabular_editor or find_tabular_editor()
+    if not executable and args.install_te2:
+        executable = install_tabular_editor(args.te2_url)
+    tabular_editor = check_tabular_editor(executable)
+    root = args.root.resolve()
+    search_root = (root / args.folder).resolve() if args.folder else root
+    if not search_root.is_dir() or not search_root.is_relative_to(root):
+        raise ConfigError(
+            f"Folder {search_root} does not exist inside {root}."
+        )
+
+    general_rules = root / GENERAL_RULES_PATH
+    if general_rules.is_file():
+        validate_rules_file(general_rules)
+    elif not args.skip_general_rules_check:
+        raise ConfigError(
+            f"General BPA rules are missing: {GENERAL_RULES_PATH.as_posix()}\n"
+            f"Add the file as described in the work instruction: "
+            f"{args.workinstruction_url}\n"
+            "To roll out BPA one model at a time, "
+            "use --skip-general-rules-check."
+        )
+
+    models = find_models(search_root, args.include or DEFAULT_PATTERNS)
+
+    failed: list[str] = []
+    skipped: list[str] = []
+    analyzed = 0
+    for folder, source in models:
+        if folder.is_relative_to(root):
+            name = folder.relative_to(root).as_posix()
+        else:
+            name = str(folder)
+        local_rules = folder / RULES_FILE_NAME
+        if local_rules.is_file():
+            rules = local_rules
+            validate_rules_file(rules)
+        elif general_rules.is_file():
+            rules = general_rules
+        else:
+            print(f"WARNING: skipped {name}: no rules file.")
+            skipped.append(name)
+            continue
+
+        origin = "model" if rules == local_rules else "general"
+        print(f"\n=== {name} ({origin} rules) ===", flush=True)
+        analyzed += 1
+        if not run_bpa(tabular_editor, source, rules, args.timeout):
+            failed.append(name)
+
+    print(
+        f"\nAnalyzed: {analyzed}, failed: {len(failed)}, "
+        f"skipped: {len(skipped)}"
+    )
+    for name in failed:
+        print(f"  FAILED: {name}")
+    if not analyzed:
+        raise ConfigError("No semantic model was analyzed.")
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the check and turn setup errors into an exit code.
+
+    Args:
+        argv: Arguments without the program name. None reads sys.argv.
+
+    Returns:
+        Process exit code, as listed in the module docstring.
+    """
+    # Model names and Tabular Editor output can hold characters that the
+    # Windows code page can't print; don't let that crash the run.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        return run(parse_args(argv))
+    except ConfigError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

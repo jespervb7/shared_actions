@@ -1,0 +1,68 @@
+name: Test bpa-check
+
+on:
+  pull_request:
+    paths:
+      - "bpa-check/**"
+      - ".github/workflows/test-bpa-check.yml"
+  push:
+    branches: [main]
+    paths:
+      - "bpa-check/**"
+      - ".github/workflows/test-bpa-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test with Tabular Editor 2
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      # The fixture becomes the workspace root, as in a calling repo.
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          path: shared_actions
+
+      - name: Copy the fixture repository to the workspace
+        shell: pwsh
+        run: |
+          $fixture = 'shared_actions/bpa-check/tests/fixtures/repo'
+          Get-ChildItem $fixture -Force | Copy-Item -Destination . -Recurse
+
+      - name: Passing model passes
+        uses: ./shared_actions/bpa-check
+        with:
+          folder: models
+          include: |
+            Passing.SemanticModel
+
+      - name: Failing model fails
+        id: failing
+        continue-on-error: true
+        uses: ./shared_actions/bpa-check
+        with:
+          folder: models
+          include: |
+            Passing.SemanticModel
+            Failing.SemanticModel
+
+      - name: Check that the failing model failed the step
+        if: steps.failing.outcome != 'failure'
+        shell: pwsh
+        run: throw 'bpa-check passed a model that violates a rule.'
+
+      # Uses the Tabular Editor installed by the action above, so the
+      # tests that need it are not skipped.
+      - name: Run pytest
+        shell: pwsh
+        working-directory: shared_actions/bpa-check
+        run: |
+          $exe = Get-ChildItem "$env:LOCALAPPDATA/TabularEditor2" `
+            -Recurse -Filter TabularEditor.exe | Select-Object -First 1
+          $env:TABULAR_EDITOR_PATH = $exe.FullName
+          python -m pip install --quiet pytest
+          python -m pytest -v

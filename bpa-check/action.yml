@@ -1,0 +1,107 @@
+name: Power BI BPA check
+description: >-
+  Runs Tabular Editor 2's Best Practice Analyzer on the semantic models
+  in the repository, using the repository's own rules: a rules file in
+  the model's folder, otherwise the general rules in .github/config.
+  Needs a Windows runner.
+
+inputs:
+  folder:
+    description: >-
+      Only search this folder, relative to the repository root, e.g. the
+      managed folder. Default: the whole repository.
+    required: false
+    default: ""
+  include:
+    description: >-
+      Globs for semantic model folders, one per line, relative to the
+      search folder. Each glob must match at least one model. Default:
+      **/*.SemanticModel
+    required: false
+    default: ""
+  skip-general-rules-check:
+    description: >-
+      Set to true to allow a repository without general rules. Models
+      without their own rules file are then skipped with a warning.
+    required: false
+    default: "false"
+  install-te2:
+    description: >-
+      Download the pinned Tabular Editor 2 version when it isn't on the
+      runner. Set to false to require an existing install.
+    required: false
+    default: "true"
+  tabular-editor-path:
+    description: >-
+      Path to an existing TabularEditor.exe or its folder. Leave empty to
+      use the TABULAR_EDITOR_PATH environment variable, then PATH, then
+      Program Files.
+    required: false
+    default: ""
+  te2-url:
+    description: >-
+      Other download location for the pinned version, e.g. an internal
+      mirror. The SHA256 must still match.
+    required: false
+    default: ""
+  workinstruction-url:
+    description: >-
+      Link shown when the general rules are missing. Leave empty for the
+      default in run_bpa.py.
+    required: false
+    default: ""
+  timeout:
+    description: Seconds before the analysis of one model is stopped.
+    required: false
+    default: "600"
+  python-version:
+    description: >-
+      Python version to set up, 3.9 or newer. Set to an empty string to
+      use the Python already on the runner.
+    required: false
+    default: "3.13"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      if: inputs.python-version != ''
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run BPA check
+      shell: pwsh
+      env:
+        # Inputs go through env, not inlined, so they can't inject
+        # commands into the script.
+        BPA_SCRIPT: ${{ github.action_path }}/run_bpa.py
+        BPA_FOLDER: ${{ inputs.folder }}
+        BPA_INCLUDE: ${{ inputs.include }}
+        BPA_SKIP_GENERAL: ${{ inputs.skip-general-rules-check }}
+        BPA_INSTALL_TE2: ${{ inputs.install-te2 }}
+        BPA_TABULAR_EDITOR: ${{ inputs.tabular-editor-path }}
+        BPA_TE2_URL: ${{ inputs.te2-url }}
+        BPA_WORKINSTRUCTION_URL: ${{ inputs.workinstruction-url }}
+        BPA_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        # "--name=value" keeps values that start with a dash intact.
+        $options = @("--timeout=$env:BPA_TIMEOUT")
+        if ($env:BPA_FOLDER) { $options += "--folder=$env:BPA_FOLDER" }
+        foreach ($line in "$env:BPA_INCLUDE" -split "`n") {
+          $glob = $line.Trim()
+          if ($glob) { $options += "--include=$glob" }
+        }
+        if ($env:BPA_SKIP_GENERAL -eq 'true') {
+          $options += '--skip-general-rules-check'
+        }
+        if ($env:BPA_INSTALL_TE2 -eq 'true') { $options += '--install-te2' }
+        if ($env:BPA_TABULAR_EDITOR) {
+          $options += "--tabular-editor=$env:BPA_TABULAR_EDITOR"
+        }
+        if ($env:BPA_TE2_URL) { $options += "--te2-url=$env:BPA_TE2_URL" }
+        if ($env:BPA_WORKINSTRUCTION_URL) {
+          $options += "--workinstruction-url=$env:BPA_WORKINSTRUCTION_URL"
+        }
+        python $env:BPA_SCRIPT @options
+        exit $LASTEXITCODE

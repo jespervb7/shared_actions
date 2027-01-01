@@ -1,0 +1,11 @@
+[
+  {
+    "ID": "NO_BAD_PREFIX",
+    "Name": "Measure names must not start with bad",
+    "Category": "Naming",
+    "Severity": 3,
+    "Scope": "Measure",
+    "Expression": "Name.StartsWith(\"bad\")",
+    "CompatibilityLevel": 1200
+  }
+]

@@ -5,7 +5,8 @@ Reusable GitHub Actions building blocks for my repositories.
 | Component | Type | Purpose |
 |---|---|---|
 | [`powerbi-bpa`](powerbi-bpa/action.yml) | Composite action | Runs Tabular Editor 2's Best Practice Analyzer (BPA) on Power BI semantic models |
-| [`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) | Reusable workflow | Wraps the action in a ready-made Windows job |
+| [`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) | Reusable workflow | Wraps `powerbi-bpa` in a ready-made Windows job |
+| [`bpa-check`](bpa-check/README.md) | Composite action | Runs BPA with the calling repository's own rules, general or per model |
 
 ## Power BI Best Practice Analyzer
 
