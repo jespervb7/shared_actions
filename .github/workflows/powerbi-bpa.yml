@@ -61,7 +61,7 @@ jobs:
       # repository, so the action is referenced by repo and tag. Move
       # this tag along with the major version you publish.
       - name: Run Best Practice Analyzer
-        uses: jespervb7/shared_actions/powerbi-bpa@main
+        uses: jespervb7/shared_actions/powerbi-bpa@v1
         with:
           path: ${{ inputs.path }}
           ruleset: ${{ inputs.ruleset }}

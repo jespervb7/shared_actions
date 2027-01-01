@@ -101,8 +101,9 @@ or the bundled ruleset:
 - Compatible change: move the major tag,
   `git tag -f v1 && git push -f origin v1`.
 - Breaking change (including ruleset changes that turn passing builds
-  red): create `v2` and update the `uses:` line in
-  [`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) to `@v2`.
+  red): create `v2` and update the `uses:` lines in
+  [`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) and
+  [`bpa-check.yml`](.github/workflows/bpa-check.yml) to `@v2`.
 
 ## Private repository access
 
