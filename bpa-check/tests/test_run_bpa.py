@@ -303,6 +303,108 @@ def test_long_summary_is_cut_off() -> None:
     assert text.count("The list is cut off here") == 2
 
 
+TMDL = """table 'It''s, 100%'
+
+\tmeasure 'a = b' =
+\t\t\tVAR x = 1
+\t\t\tRETURN x
+
+\tcolumn Id
+\t\tdataType: int64
+
+\thierarchy Calendar
+
+\t\tlevel Year
+\t\t\tcolumn: Id
+"""
+RELATIONSHIPS = """relationship 1234
+\tfromColumn: 'It''s, 100%'.Id
+\ttoColumn: Date.'Date Id'
+"""
+
+
+@pytest.fixture
+def definition(tmp_path: Path) -> Path:
+    """Create a TMDL folder with names that need quoting."""
+    folder = tmp_path.resolve() / "M.SemanticModel" / "definition"
+    (folder / "tables").mkdir(parents=True)
+    (folder / "model.tmdl").write_text("model Model\n")
+    (folder / "relationships.tmdl").write_text(RELATIONSHIPS)
+    (folder / "tables" / "T.tmdl").write_text(TMDL)
+    for name in ("A", "B"):
+        text = f"table {name}\n\n\thierarchy Same\n"
+        (folder / "tables" / f"{name}.tmdl").write_text(text)
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("name", "file", "line"),
+    [
+        ("Table (Import) 'It''s, 100%'", "tables/T.tmdl", 1),
+        ("Measure [a = b]", "tables/T.tmdl", 3),
+        ("Column 'It''s, 100%'[Id]", "tables/T.tmdl", 7),
+        ("Hierarchy Calendar", "tables/T.tmdl", 10),
+        ("Level Year", "tables/T.tmdl", 12),
+        (
+            "Relationship 'It''s, 100%'[Id] --> 'Date'[Date Id]",
+            "relationships.tmdl",
+            1,
+        ),
+        # An unknown column falls back to its table.
+        ("Column 'It''s, 100%'[New]", "tables/T.tmdl", 1),
+        # Two tables have this hierarchy, so neither is picked.
+        ("Hierarchy Same", "model.tmdl", 1),
+        ("Model Model", "model.tmdl", 1),
+        ("", "model.tmdl", 1),
+    ],
+)
+def test_locate(definition: Path, name: str, file: str, line: int) -> None:
+    """Findings point to the declaration, or to a safe fallback."""
+    index = run_bpa.index_tmdl(definition)
+    assert run_bpa.locate(name, definition, index) == (definition / file, line)
+
+
+def test_link_findings(definition: Path) -> None:
+    """Only errors and warnings get a location, and text is escaped."""
+    output = """Loading model...
+::warning:: Measure [a = b] violates rule "100%"
+Measure [a = b] violates rule "info"
+::error:: Error loading file
+"""
+    root = definition.parents[1]
+    folder = "M.SemanticModel/definition"
+    assert run_bpa.link_findings(output, definition, root).splitlines() == [
+        "Loading model...",
+        f"::warning file={folder}/tables/T.tmdl,line=3::"
+        'Measure [a = b] violates rule "100%25"',
+        'Measure [a = b] violates rule "info"',
+        f"::error file={folder}/model.tmdl,line=1::Error loading file",
+    ]
+
+
+def test_link_findings_in_a_bim_file(tmp_path: Path) -> None:
+    """A model.bim gets its annotations on the file as a whole."""
+    bim = tmp_path / "model.bim"
+    bim.write_text("{}")
+    output = '::warning:: Measure [a] violates rule "b"'
+    linked = run_bpa.link_findings(output, bim, tmp_path)
+    assert linked.startswith("::warning file=model.bim,line=1::Measure [a]")
+
+
+@needs_te2
+def test_real_te2_finding_is_linked(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The error of the real program points to the measure."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("TF_BUILD", raising=False)
+    assert check(repo, "--include", FAILING) == 1
+    place = f"{FAILING}/definition/tables/Sales.tmdl,line=3"
+    assert f"::error file={place}::Measure [bad" in capsys.readouterr().out
+
+
 @needs_te2
 def test_real_te2_findings_reach_the_summary(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
