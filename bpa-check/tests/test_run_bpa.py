@@ -27,6 +27,12 @@ TE2 = os.environ.get("TABULAR_EDITOR_PATH")
 needs_te2 = pytest.mark.skipif(not TE2, reason="TABULAR_EDITOR_PATH not set")
 
 
+@pytest.fixture(autouse=True)
+def no_job_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep test results out of the summary of a GitHub run."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """Copy the fixture repository, so tests can change it."""
@@ -42,9 +48,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Path]]:
     """
     analyzed: list[tuple[str, Path]] = []
 
-    def fake_run(exe: str, source: Path, rules: Path, timeout: int) -> bool:
+    def fake_run(
+        exe: str, source: Path, rules: Path, timeout: int
+    ) -> tuple[bool, str]:
         analyzed.append((source.parent.name, rules))
-        return "Failing" not in source.parent.name
+        return "Failing" not in source.parent.name, ""
 
     monkeypatch.setattr(run_bpa, "check_tabular_editor", lambda value: "te2")
     monkeypatch.setattr(run_bpa, "run_bpa", fake_run)
@@ -248,6 +256,65 @@ def test_unprintable_names_do_not_crash(
     assert check(repo, "--include", "**/売上.SemanticModel") == 0
     sys.stdout.flush()
     assert "売上" in raw.getvalue().decode("utf-8")
+
+
+def test_parse_findings() -> None:
+    """Severities are recognized and other output is ignored."""
+    output = """
+Tabular Editor 2.29.0 (build 2.29.9750.30716)
+::error:: Measure [a] violates rule "Rule "A" here"
+::warning:: Column 'T'[b] violates rule "B"
+Table 'T' violates rule "C"
+::error:: Error loading file
+No objects in violation of Best Practices.
+"""
+    assert run_bpa.parse_findings(output) == [
+        ("error", "Measure [a]", 'Rule "A" here'),
+        ("warning", "Column 'T'[b]", "B"),
+        ("info", "Table 'T'", "C"),
+        ("error", "", "Error loading file"),
+    ]
+
+
+def test_summary_lists_models_and_findings() -> None:
+    """Counts, skipped models and escaped findings are in the report."""
+    findings = [
+        run_bpa.Finding("info", "Measure [x|y]", "I"),
+        run_bpa.Finding("error", "Measure [z]", "E"),
+    ]
+    results = [
+        run_bpa.ModelResult("Good", True, []),
+        run_bpa.ModelResult("Bad", False, findings),
+    ]
+    text = run_bpa.build_summary(results, ["New"])
+    assert "| Good | ✅ Passed | 0 | 0 | 0 |" in text
+    assert "| Bad | ❌ Failed | 1 | 0 | 1 |" in text
+    assert "| New | ⚠️ Skipped: no rules file |" in text
+    assert r"| info | Measure \[x\|y\] | I |" in text
+    assert text.index("| error |") < text.index("| info |")
+
+
+def test_long_summary_is_cut_off() -> None:
+    """A huge list stays below GitHub's limit and says it was cut."""
+    findings = [run_bpa.Finding("info", "x" * 200, "y" * 200)] * 3000
+    result = run_bpa.ModelResult("Big", True, findings)
+    text = run_bpa.build_summary([result, result], [])
+    assert len(text.encode("utf-8")) < 1024 * 1024
+    assert text.count("The list is cut off here") == 2
+
+
+@needs_te2
+def test_real_te2_findings_reach_the_summary(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output format of the real program is understood."""
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert check(repo) == 1
+    text = summary.read_text(encoding="utf-8")
+    assert "Failing.SemanticModel | ❌ Failed | 1 | 0 | 0 |" in text
+    assert "Passing.SemanticModel | ✅ Passed | 0 | 0 | 0 |" in text
 
 
 @needs_te2
