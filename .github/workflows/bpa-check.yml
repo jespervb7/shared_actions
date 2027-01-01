@@ -93,6 +93,7 @@ jobs:
 
       # A local "./bpa-check" path would resolve to the CALLER's
       # repository, so the action is referenced by repo and branch.
+      # Every caller gets the action from main, whichever tag they use.
       - name: Run BPA check
         uses: jespervb7/shared_actions/bpa-check@main
         with:

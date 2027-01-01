@@ -2,9 +2,8 @@
 
 A composite action that runs the Best Practice Analyzer (BPA) of
 [Tabular Editor 2](https://github.com/TabularEditor/TabularEditor) on the
-semantic models in the calling repository. Use it when the repository
-keeps its own BPA rules; [`powerbi-bpa`](../README.md#power-bi-best-practice-analyzer)
-applies one bundled ruleset instead.
+semantic models in the calling repository, with the rules that repository
+keeps itself.
 
 ## Usage
 
@@ -62,6 +61,11 @@ Every rules file is a non-empty JSON array of BPA rules, named
 1. The file in the model's `.SemanticModel` folder, if there is one. It
    replaces the general rules; the two are not combined.
 2. Otherwise the general rules in `.github/config/`.
+
+To start with a general set of rules, copy
+[`general_ruleset.json`](general_ruleset.json) to
+`.github/config/best_practices_semantic_model.json` in the calling
+repository.
 
 The general rules are required. To introduce BPA one model at a time, set
 `skip-general-rules-check: true` and add a rules file to each model that

@@ -1,0 +1,56 @@
+name: Release
+
+# Tags the current main as a new version and moves the major tag (v1)
+# to it. Start it from the Actions tab: Release > Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version, e.g. v1.0.1
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+# Two releases at once could leave the major tag on the older one.
+concurrency: release
+
+jobs:
+  release:
+    name: Tag the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository with all tags
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check the version and push the tags
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$GITHUB_REF" == refs/heads/main ]] ||
+            fail "Release from main, not from $GITHUB_REF."
+          number='(0|[1-9][0-9]*)'
+          [[ "$VERSION" =~ ^v$number\.$number\.$number$ ]] ||
+            fail "'$VERSION' is not a version like v1.0.1."
+          major="${VERSION%%.*}"
+
+          # The major tag must never move back to an older version.
+          latest="$(git tag --list "$major.*.*" | sort -V | tail -n 1)"
+          newest="$(printf '%s\n' "$latest" "$VERSION" | sort -V | tail -n 1)"
+          [[ "$VERSION" != "$latest" && "$VERSION" == "$newest" ]] ||
+            fail "$VERSION must be higher than the latest release, $latest."
+
+          git tag "$VERSION"
+          git tag --force "$major"
+          git push --atomic origin \
+            "refs/tags/$VERSION" "+refs/tags/$major"
+          echo "Released $VERSION and moved $major to it." |
+            tee -a "$GITHUB_STEP_SUMMARY"
