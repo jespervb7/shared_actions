@@ -1,0 +1,107 @@
+name: Power BI BPA check
+
+# Reusable workflow: a thin wrapper that picks a Windows runner, checks
+# out the calling repository and runs the bpa-check composite action.
+#
+# Call it from another repository with:
+#   jobs:
+#     bpa:
+#       uses: jespervb7/shared_actions/.github/workflows/bpa-check.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      folder:
+        description: >-
+          Only search this folder, relative to the repository root, e.g.
+          the managed folder. Default: the whole repository.
+        type: string
+        required: false
+        default: ""
+      include:
+        description: >-
+          Globs for semantic model folders, one per line, relative to
+          the search folder. Each glob must match at least one model.
+          Default: **/*.SemanticModel
+        type: string
+        required: false
+        default: ""
+      skip-general-rules-check:
+        description: >-
+          Allow a repository without general rules. Models without their
+          own rules file are then skipped with a warning.
+        type: boolean
+        required: false
+        default: false
+      install-te2:
+        description: >-
+          Download the pinned Tabular Editor 2 version when it isn't on
+          the runner.
+        type: boolean
+        required: false
+        default: true
+      tabular-editor-path:
+        description: >-
+          Path to an existing TabularEditor.exe or its folder on the
+          runner. Leave empty to search for it.
+        type: string
+        required: false
+        default: ""
+      te2-url:
+        description: >-
+          Other download location for the pinned version, e.g. an
+          internal mirror. The SHA256 must still match.
+        type: string
+        required: false
+        default: ""
+      workinstruction-url:
+        description: >-
+          Link shown when the general rules are missing. Leave empty for
+          the default.
+        type: string
+        required: false
+        default: ""
+      timeout:
+        description: Seconds before the analysis of one model is stopped.
+        type: number
+        required: false
+        default: 600
+      python-version:
+        description: >-
+          Python version to set up, 3.9 or newer. Set to an empty string
+          to use the runner's Python.
+        type: string
+        required: false
+        default: "3.13"
+      runs-on:
+        description: Windows runner label to use.
+        type: string
+        required: false
+        default: windows-latest
+
+permissions:
+  contents: read
+
+jobs:
+  bpa:
+    name: Run BPA check
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      # A local "./bpa-check" path would resolve to the CALLER's
+      # repository, so the action is referenced by repo and branch.
+      - name: Run BPA check
+        uses: jespervb7/shared_actions/bpa-check@main
+        with:
+          folder: ${{ inputs.folder }}
+          include: ${{ inputs.include }}
+          skip-general-rules-check: ${{ inputs.skip-general-rules-check }}
+          install-te2: ${{ inputs.install-te2 }}
+          tabular-editor-path: ${{ inputs.tabular-editor-path }}
+          te2-url: ${{ inputs.te2-url }}
+          workinstruction-url: ${{ inputs.workinstruction-url }}
+          timeout: ${{ inputs.timeout }}
+          python-version: ${{ inputs.python-version }}

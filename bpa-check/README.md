@@ -8,6 +8,34 @@ applies one bundled ruleset instead.
 
 ## Usage
 
+The calling repository needs its [rules files](#rules-files) in place.
+
+### Reusable workflow
+
+The least setup: it picks a Windows runner and checks out the repository.
+Add this to the calling repository as `.github/workflows/bpa.yml`:
+
+```yaml
+name: BPA check
+on:
+  pull_request:
+
+jobs:
+  bpa:
+    uses: jespervb7/shared_actions/.github/workflows/bpa-check.yml@v1
+    with:
+      folder: managed          # optional
+```
+
+It takes the same inputs as the action, plus `runs-on` for another
+Windows runner label. If `shared_actions` is private, first
+[allow access from other repositories](../README.md#private-repository-access).
+
+### Composite action
+
+Use the action itself to add steps before or after the check in the same
+job:
+
 ```yaml
 jobs:
   bpa:
