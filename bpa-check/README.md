@@ -83,9 +83,13 @@ model must be analyzed.
 Violations below severity 3 are reported but don't fail the run.
 
 On GitHub, the run's Summary page has a table with the errors, warnings
-and infos per model, and a list of the findings in each model. Errors
-and warnings also appear there as annotations, but GitHub limits how many
-it shows and they don't name the model.
+and infos per model, and a list of the findings in each model.
+
+Errors and warnings are also annotations on the file and line where the
+object is declared, so a pull request shows them under Files changed.
+GitHub limits how many annotations it shows. If an object can't be found
+in the model files, the annotation is on its table or on the model file;
+for a `model.bim` it is always on the file as a whole.
 
 ## Tabular Editor version
 

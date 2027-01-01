@@ -65,6 +65,25 @@ TE2_SHA256 = "C0D3A7ABDA4572BAAF3AEEDF9CB342CE7AD4D9840E6438D6B13DF02267D308A4"
 
 SEVERITIES = ("error", "warning", "info")
 VIOLATION = re.compile(r'^(?P<object>.*?) violates rule "(?P<rule>.*)"$')
+# What Tabular Editor puts before a name, e.g. "Table (Import) 'Sales'".
+OBJECT_KIND = re.compile(r"^(?:Calculated )?(\w+)(?: \([^)]*\))? (.*)$")
+TMDL_NAME = r"'(?:[^']|'')*'|[^\s=.]+"
+TMDL_DECLARATION = re.compile(rf"^(\t*)(\w+) ({TMDL_NAME})")
+TMDL_RELATIONSHIP_END = re.compile(
+    rf"^\t(from|to)Column: ({TMDL_NAME})\.('.*'|\S+)\s*$"
+)
+# TMDL keyword: (indent of its declaration, name in Tabular Editor).
+TMDL_KINDS = {
+    "table": (0, "Table"),
+    "expression": (0, "Expression"),
+    "role": (0, "Role"),
+    "cultureInfo": (0, "Translation"),
+    "column": (1, "Column"),
+    "measure": (1, "Measure"),
+    "hierarchy": (1, "Hierarchy"),
+    "partition": (1, "Partition"),
+    "level": (2, "Level"),
+}
 # GitHub rejects a job summary over 1 MiB, so very long lists are cut.
 MAX_SUMMARY_FINDINGS = 2000
 
@@ -378,7 +397,7 @@ def ci_flags() -> list[str]:
 def run_bpa(
     tabular_editor: str, source: Path, rules: Path, timeout: int
 ) -> tuple[bool, str]:
-    """Run BPA on one model and print the Tabular Editor output.
+    """Run BPA on one model.
 
     Args:
         tabular_editor: Path to TabularEditor.exe.
@@ -403,15 +422,158 @@ def run_bpa(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        message = f"Tabular Editor did not finish within {timeout} seconds."
-        print(message)
-        return False, f"::error::{message}"
+        prefix = "::error:: " if ci_flags() == ["-G"] else ""
+        return False, (
+            f"{prefix}Tabular Editor did not finish within "
+            f"{timeout} seconds.\n"
+        )
     except OSError as error:
         raise ConfigError(
             f"Could not start Tabular Editor: {error}"
         ) from error
-    print(result.stdout, end="", flush=True)
     return result.returncode == 0, result.stdout
+
+
+def index_tmdl(definition: Path) -> dict[str, tuple[Path, int]]:
+    """Find where the objects of a TMDL model are declared.
+
+    Args:
+        definition: The TMDL "definition" folder.
+
+    Returns:
+        The file and line per object, by the name that Tabular Editor
+        gives it, e.g. "Column 'Sales'[Id]". Names that fit more than
+        one object are left out.
+    """
+    found: dict[str, list[tuple[Path, int]]] = {}
+    for path in sorted(definition.rglob("*.tmdl")):
+        table = start = ""
+        relationship = 0
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        for number, line in enumerate(text.split("\n"), start=1):
+            end = TMDL_RELATIONSHIP_END.match(line)
+            if end and relationship:
+                column = f"'{bare_name(end[2])}'[{plain_name(end[3])}]"
+                if end[1] == "from":
+                    start = column
+                else:
+                    key = f"Relationship {start} --> {column}"
+                    found.setdefault(key, []).append((path, relationship))
+                continue
+            match = TMDL_DECLARATION.match(line)
+            if not match:
+                continue
+            indent, keyword, name = len(match[1]), match[2], match[3]
+            if indent == 0:
+                relationship = number if keyword == "relationship" else 0
+                table = bare_name(name) if keyword == "table" else ""
+            expected, kind = TMDL_KINDS.get(keyword, (None, ""))
+            if indent != expected:
+                continue
+            if kind == "Table":
+                key = f"Table '{table}'"
+            elif kind == "Column":
+                key = f"Column '{table}'[{plain_name(name)}]"
+            elif kind == "Measure":
+                key = f"Measure [{plain_name(name)}]"
+            else:
+                key = f"{kind} {plain_name(name)}"
+            found.setdefault(key, []).append((path, number))
+    return {key: places[0] for key, places in found.items() if not places[1:]}
+
+
+def bare_name(name: str) -> str:
+    """Remove the quotes around a TMDL name; inner ones stay doubled.
+
+    Args:
+        name: Name as written in TMDL.
+
+    Returns:
+        The name as it is between the quotes of 'Sales'.
+    """
+    return name[1:-1] if name.startswith("'") else name
+
+
+def plain_name(name: str) -> str:
+    """Turn a TMDL name into the name of the object.
+
+    Args:
+        name: Name as written in TMDL.
+
+    Returns:
+        The name without TMDL quoting.
+    """
+    return bare_name(name).replace("''", "'")
+
+
+def locate(
+    name: str, source: Path, index: dict[str, tuple[Path, int]]
+) -> tuple[Path, int]:
+    """Find the file and line to show a finding at.
+
+    Args:
+        name: Object as Tabular Editor prints it, or "" if unknown.
+        source: TMDL "definition" folder or model.bim file.
+        index: Result of index_tmdl.
+
+    Returns:
+        Where the object is declared. Otherwise its table, and if that
+        isn't found either, the start of the model file.
+    """
+    match = OBJECT_KIND.match(name)
+    if match:
+        place = index.get(f"{match[1]} {match[2]}")
+        table = re.match(r"'(?:[^']|'')*'", match[2])
+        if not place and table:
+            place = index.get(f"Table {table[0]}")
+        if place:
+            return place
+    return (source / "model.tmdl" if source.is_dir() else source), 1
+
+
+def link_findings(output: str, source: Path, root: Path) -> str:
+    """Add the file and line to the errors and warnings for GitHub.
+
+    GitHub then shows them in the changed files of a pull request.
+
+    Args:
+        output: What Tabular Editor printed with the -G flag.
+        source: TMDL "definition" folder or model.bim file.
+        root: Repository root, which GitHub's paths are relative to.
+
+    Returns:
+        The output with a location in each error and warning.
+    """
+    index = index_tmdl(source) if source.is_dir() else {}
+    lines = []
+    for line in output.splitlines():
+        match = re.match(r"^\s*::(error|warning)::\s*(.*)$", line)
+        if match:
+            text = match[2]
+            violation = VIOLATION.match(text)
+            path, number = locate(
+                violation["object"] if violation else "", source, index
+            )
+            file = escape_command(path.relative_to(root).as_posix())
+            file = file.replace(":", "%3A").replace(",", "%2C")
+            line = (
+                f"::{match[1]} file={file},line={number}::"
+                f"{escape_command(text)}"
+            )
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def escape_command(text: str) -> str:
+    """Escape text for a GitHub workflow command.
+
+    Args:
+        text: Text to show.
+
+    Returns:
+        The text in the form that GitHub turns back into the original.
+    """
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def parse_findings(output: str) -> list[Finding]:
@@ -582,6 +744,9 @@ def run(args: argparse.Namespace) -> int:
         print(f"\n=== {name} ({origin} rules) ===", flush=True)
         passed, output = run_bpa(tabular_editor, source, rules, args.timeout)
         results.append(ModelResult(name, passed, parse_findings(output)))
+        if ci_flags() == ["-G"] and source.is_relative_to(root):
+            output = link_findings(output, source, root)
+        print(output, end="", flush=True)
 
     failed = [result.name for result in results if not result.passed]
     print(
