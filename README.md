@@ -95,15 +95,33 @@ Environment variables (optional):
 
 ## Versioning
 
-Callers reference a tag (`@v1`). After changing the action, the script
-or the bundled ruleset:
+Releases follow [semantic versioning](https://semver.org/). One version
+covers the whole repository. Callers choose how to pin it:
 
-- Compatible change: move the major tag,
-  `git tag -f v1 && git push -f origin v1`.
-- Breaking change (including ruleset changes that turn passing builds
-  red): create `v2` and update the `uses:` lines in
-  [`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) and
-  [`bpa-check.yml`](.github/workflows/bpa-check.yml) to `@v2`.
+| Reference | What the caller gets |
+|---|---|
+| `@v1` | The newest `v1.x.x`: fixes and new features, no breaking changes |
+| `@v1.0.0` | Exactly that version |
+
+For an exact version, call the action itself
+(`jespervb7/shared_actions/bpa-check@v1.0.0`). The reusable workflows
+always run the newest `v1` action, also when called with `@v1.0.0`.
+
+### Release a version
+
+1. Merge the change into `main`.
+2. Pick the version: raise the last number for a fix, the middle one for
+   a new optional input or feature, and the first one for a breaking
+   change. A ruleset change that turns passing builds red is breaking.
+3. Run the [Release workflow](https://github.com/jespervb7/shared_actions/actions/workflows/release.yml)
+   on `main` with that version, e.g. `v1.0.1`. It creates the tag and
+   moves the major tag to it.
+
+Before a new major version, change the `@v1` references in
+[`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) and
+[`bpa-check.yml`](.github/workflows/bpa-check.yml) to the new one. The
+release fails if one is left. Repositories on `@v1` stay there until they
+change their reference.
 
 ## Private repository access
 
