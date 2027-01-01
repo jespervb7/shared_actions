@@ -1,0 +1,12 @@
+table Sales
+
+	measure Total = 1
+
+	column Id
+		dataType: int64
+		sourceColumn: Id
+		summarizeBy: none
+
+	partition Sales = m
+		mode: import
+		source = #table({"Id"}, {{1}})
