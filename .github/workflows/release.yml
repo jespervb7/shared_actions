@@ -48,13 +48,6 @@ jobs:
           [[ "$VERSION" != "$latest" && "$VERSION" == "$newest" ]] ||
             fail "$VERSION must be higher than the latest release, $latest."
 
-          # The reusable workflows name the major version of the action
-          # they run. With an old one, callers get the old script.
-          wrong="$(grep -rnE "$GITHUB_REPOSITORY/[^ ]+@" .github/workflows |
-            grep -vE "@$major\$" || true)"
-          [[ -z "$wrong" ]] ||
-            fail "Change these references to @$major first: $wrong"
-
           git tag "$VERSION"
           git tag --force "$major"
           git push --atomic origin \

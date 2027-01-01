@@ -98,14 +98,15 @@ Environment variables (optional):
 Releases follow [semantic versioning](https://semver.org/). One version
 covers the whole repository. Callers choose how to pin it:
 
-| Reference | What the caller gets |
+| Reference to an action | What the caller gets |
 |---|---|
-| `@v1` | The newest `v1.x.x`: fixes and new features, no breaking changes |
-| `@v1.0.0` | Exactly that version |
+| `bpa-check@v1` | The newest `v1.x.x`: fixes and new features, no breaking changes |
+| `bpa-check@v1.0.0` | Exactly that version |
 
-For an exact version, call the action itself
-(`jespervb7/shared_actions/bpa-check@v1.0.0`). The reusable workflows
-always run the newest `v1` action, also when called with `@v1.0.0`.
+The tags only pin the actions. The reusable workflows run the action from
+`main`, whichever tag the caller uses, so their callers get each change
+as soon as it is merged. Only the workflows in `v1.0.0` still run the
+`v1` action. To stay on a released version, call the action itself.
 
 ### Release a version
 
@@ -117,11 +118,8 @@ always run the newest `v1` action, also when called with `@v1.0.0`.
    on `main` with that version, e.g. `v1.0.1`. It creates the tag and
    moves the major tag to it.
 
-Before a new major version, change the `@v1` references in
-[`powerbi-bpa.yml`](.github/workflows/powerbi-bpa.yml) and
-[`bpa-check.yml`](.github/workflows/bpa-check.yml) to the new one. The
-release fails if one is left. Repositories on `@v1` stay there until they
-change their reference.
+Callers of an action at `@v1` stay there after a new major version, until
+they change their reference.
 
 ## Private repository access
 
